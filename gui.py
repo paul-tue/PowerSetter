@@ -178,10 +178,20 @@ class Ui_MainWindow(object):
         self.horizontalLayout.addWidget(self.power_spinbox)
 
         spacerItem5 = QtWidgets.QSpacerItem(
-            40, 20,
+            20, 20,
             QtWidgets.QSizePolicy.Fixed,
             QtWidgets.QSizePolicy.Minimum
         )
+        self.horizontalLayout.addItem(spacerItem5)
+
+        self.closed_loop_checkbox = QtWidgets.QCheckBox(self.layoutWidget)
+        font = QtGui.QFont()
+        font.setPointSize(10)
+        self.closed_loop_checkbox.setFont(font)
+        self.closed_loop_checkbox.setObjectName("closed_loop_checkbox")
+        self.closed_loop_checkbox.setText("Closed loop")
+        self.horizontalLayout.addWidget(self.closed_loop_checkbox)
+
         self.horizontalLayout.addItem(spacerItem5)
 
         self.apply_power_button = QtWidgets.QPushButton(self.layoutWidget)

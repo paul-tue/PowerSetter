@@ -130,25 +130,30 @@ class StatusBarManager(QtCore.QObject):
             f"color: {color}; padding-left: 10px;"
         )
 
+    def _start_timer(self, timeout_ms: int):
+        if self._clear_timer.isActive():
+            self._clear_timer.stop()
+        self._clear_timer.start(timeout_ms)
+
     def show_message(self, text: str, timeout_ms: int = 4000):
         self._set_msg_style(self.MSG_DEFAULT)
         self.msg_label.setText(text)
-        self._clear_timer.start(timeout_ms)
+        self._start_timer(timeout_ms)
 
     def show_success(self, text="Done", timeout_ms=3000):
         self._set_msg_style(self.MSG_SUCCESS)
         self.msg_label.setText(f"✓ {text}")
-        self._clear_timer.start(timeout_ms)
+        self._start_timer(timeout_ms)
 
     def show_warning(self, text="Warning", timeout_ms=5000):
         self._set_msg_style(self.MSG_WARNING)
         self.msg_label.setText(f"⚠ {text}")
-        self._clear_timer.start(timeout_ms)
+        self._start_timer(timeout_ms)
 
     def show_error(self, text="Error", timeout_ms=6000):
         self._set_msg_style(self.MSG_ERROR)
         self.msg_label.setText(f"✗ {text}")
-        self._clear_timer.start(timeout_ms)
+        self._start_timer(timeout_ms)
 
     def clear_temp_message(self):
         self.msg_label.setText("")

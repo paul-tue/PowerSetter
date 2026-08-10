@@ -7,6 +7,8 @@ import os
 
 from gui import Ui_MainWindow
 from calibration import PolarizerCalibration
+from closed_loop_controller import ClosedLoopController
+from closed_loop_dialog import ClosedLoopDialog
 from polarizer import Polarizer
 from newport import Newport_2936R
 from calibration_dialog import CalibrationDialog
@@ -35,13 +37,14 @@ class LaserPowerSetterWindow(QtWidgets.QMainWindow):
         self.log = PowerControlLogger()
         self.log.info(f"Application started")
         
-        # variable for setting in-vivo or ex-vivo
+        # member for setting in-vivo or ex-vivo
         self.setup_mode = None
-        self._ask_setup_mode()
         
         # start main UI
         self.ui = Ui_MainWindow()
         self.ui.setupUi(self)
+        self.raise_()
+        self.activateWindow()
         self._center_on_cursor_screen()
 
         # statusbar manager
@@ -54,13 +57,8 @@ class LaserPowerSetterWindow(QtWidgets.QMainWindow):
         self.selected_wavelength = None
         self.calibration_timestamp = None
 
-        # GUI connections
-        self._setup_ui_state()
-        self._connect_signals()
-        self._configure_power_widgets()
-
-        # Calibration handling
-        self.calibration = PolarizerCalibration(mode=self.setup_mode)
+        # ask for in-vivo or ex-vivo mode
+        QtCore.QTimer.singleShot(0, self._ask_setup_mode)
 
     # ------------------------------------------------------------------
     # Choose setup mode dialog
@@ -74,6 +72,7 @@ class LaserPowerSetterWindow(QtWidgets.QMainWindow):
         in_vivo_btn = msg.addButton("In-vivo", QtWidgets.QMessageBox.AcceptRole)
         ex_vivo_btn = msg.addButton("Ex-vivo", QtWidgets.QMessageBox.AcceptRole)
 
+        msg.setWindowModality(QtCore.Qt.ApplicationModal)
         msg.exec()
 
         if msg.clickedButton() == in_vivo_btn:
@@ -82,6 +81,24 @@ class LaserPowerSetterWindow(QtWidgets.QMainWindow):
             self.setup_mode = self.MODE_EX_VIVO
         self.log.info(f"Selected mode: {self.setup_mode}")
         self.setWindowTitle(f"PowerControl — {self.setup_mode}")
+
+        self._init_after_setup_mode()
+
+    # ------------------------------------------------------------------
+    # Continue init after user has selected a setup
+    # ------------------------------------------------------------------
+    def _init_after_setup_mode(self):
+         # GUI connections
+        self._setup_ui_state()
+        self._connect_signals()
+        self._configure_power_widgets()
+
+        # Calibration & closed loop handling
+        self.calibration = PolarizerCalibration(mode=self.setup_mode)
+        self.closed_loop = None
+        self._closed_loop_enabled = False   # master switch
+        self._correction_iterations = 0
+        self._max_corrections = 3
 
     # ------------------------------------------------------------------
     # Hardware setup
@@ -141,6 +158,9 @@ class LaserPowerSetterWindow(QtWidgets.QMainWindow):
         else:
             self._update_lcd_number(None)
 
+        self.ui.closed_loop_checkbox.setChecked(False)
+        self._closed_loop_enabled = False
+
         # Disable calibration if powermeter missing
         #if self.powermeter is None:
         #    self.ui.start_calibration_button.setEnabled(False)
@@ -161,6 +181,7 @@ class LaserPowerSetterWindow(QtWidgets.QMainWindow):
         
         # Power control
         self.ui.apply_power_button.clicked.connect(self.apply_power)
+        self.ui.closed_loop_checkbox.toggled.connect(self._on_closed_loop_toggled)
 
         # Manual polarizer movement
         self.ui.pushButton_1.clicked.connect(lambda: self._move_polarizer_manually(+1.0))
@@ -188,6 +209,9 @@ class LaserPowerSetterWindow(QtWidgets.QMainWindow):
         self.ui.powerSlider.valueChanged.connect(self._slider_to_spinbox)
         self.ui.power_spinbox.valueChanged.connect(self._spinbox_to_slider)
 
+        # tooltip
+        self.ui.closed_loop_checkbox.setToolTip("Requires powermeter (Channel B) to be connected")
+
     def _slider_to_spinbox(self, value: int):
         # slider: 5–500  →  spinbox: 0.5–50.0 mW
         power_mw = value / 10.0
@@ -202,6 +226,32 @@ class LaserPowerSetterWindow(QtWidgets.QMainWindow):
         self.ui.powerSlider.blockSignals(True)
         self.ui.powerSlider.setValue(slider_value)
         self.ui.powerSlider.blockSignals(False)
+
+    def _on_closed_loop_toggled(self, checked: bool):
+        if checked and self.powermeter is None:
+            self._error(
+                "<b>Closed-loop control requires a connected powermeter!</b><br><br>"
+                "The system powermeter is not available, make sure the powermeter is turned on and is connected.<br>"
+                "Hardware changes are taking effect after restart. Closed-loop mode will be disabled."
+            )
+            self.status_mgr.show_warning("Closed loop unavailable (no powermeter)")
+
+            # revert checkbox without triggering signal again
+            self.ui.closed_loop_checkbox.blockSignals(True)
+            self.ui.closed_loop_checkbox.setChecked(False)
+            self.ui.closed_loop_checkbox.blockSignals(False)
+
+            self._closed_loop_enabled = False
+            return
+
+        self._closed_loop_enabled = checked
+
+        if checked:
+            self.status_mgr.show_success("Closed loop enabled")
+            self.log.info("Closed loop enabled")
+        else:
+            self.status_mgr.show_message("Closed loop disabled")
+            self.log.info("Closed loop disabled")
 
     # -----------------------------
     # Plot display
@@ -269,27 +319,28 @@ class LaserPowerSetterWindow(QtWidgets.QMainWindow):
         if age_days > 10:
             info_string += f"<br><br><b>Calibration is older than 10 days!</b>"
             self.log.warning("Using calibration older than 10 days")
-            self.status_mgr.show_warning("Old calibration file")
+            self.status_mgr.show_warning("Old calibration file!")
         self._info(info_string)
-
-        self.calibration.export_plot()
-        self._load_plot_image()
 
         if self.powermeter != None:
             self.log.info(f"Setting powermeter wavelength to {self.selected_wavelength} nm")
             self.status_mgr.show_message("Set PM wavelength")
             self.powermeter.set_wavelength(self.selected_wavelength)
 
+        self.calibration.export_plot()
+        self._load_plot_image()
+
     # ------------------------------------------------------------------
     # Power control
     # ------------------------------------------------------------------
     def apply_power(self):
-        p_target = self.ui.power_spinbox.value()*1e-3 # Watt!
+        p_target = self.ui.power_spinbox.value()*1e-3 # p_target = Watt!
         try:
             angle = self.calibration.angle_for_power(p_target)
             #self.status_mgr.set_power(p_target*1e3)
             self.log.info(
-                f"Power request | {p_target*1e3:.2f} mW | {self.selected_wavelength} nm | Mode={self.setup_mode}")
+                f"Power request | {p_target*1e3:.2f} mW | {self.selected_wavelength} nm | Mode: {self.setup_mode} | Closed loop: {self._closed_loop_enabled}")
+            self.status_mgr.show_message(f"Power request: {p_target*1e3:.2f} mW", timeout_ms=1000)
         except ValueError:
             self.status_mgr.show_error("Outside calibrated range!")
             self._error(f"Calibration file does not cover {p_target*1e3} mW!")
@@ -316,6 +367,7 @@ class LaserPowerSetterWindow(QtWidgets.QMainWindow):
                 self.status_mgr.stage_connected(False)
                 self.status_mgr.show_error("Stage disconnected")
             self._pending_power = p_target
+            self._correction_iterations = 0   # reset loop
             self._wait_for_stage_settle(angle)
 
     # ------------------------------------------------------------------
@@ -341,7 +393,7 @@ class LaserPowerSetterWindow(QtWidgets.QMainWindow):
     # ------------------------------------------------------------------
     def start_calibration(self):
         if self.powermeter is None or self.polarizer is None:
-            self._info(
+            self._error(
                 "<b>Calibration requires rotational stage and powermeter!</b><br><br>"
                 "Restart the application to let hardware changes take effect."
             )
@@ -421,16 +473,16 @@ class LaserPowerSetterWindow(QtWidgets.QMainWindow):
     # Helpers
     # ------------------------------------------------------------------
     def _wait_for_stage_settle(self, target, tol=0.05, stable_cycles=3):
+        "Rotational stage tends to stop moving before the position is reached"
+        "or sometimes overshoots"
         self._stable_counter = 0
 
         def poll():
             pos = self.polarizer.get_position()
-
             if abs(pos - target) < tol:
                 self._stable_counter += 1
             else:
                 self._stable_counter = 0
-
             if self._stable_counter >= stable_cycles:
                 self._after_stage_move(target, self._pending_power)
             else:
@@ -447,9 +499,55 @@ class LaserPowerSetterWindow(QtWidgets.QMainWindow):
         if p_target:
             self.status_mgr.set_power(p_target*1e3)
         self._update_lcd_number(angle)
-        self.log.info(
-            f"Stage moved | angle={angle:.2f}°")
-        self.status_mgr.show_success(f"Stage moved to {angle:.2f}°")
+        if (self.powermeter is None or not self._closed_loop_enabled or p_target is None):
+            self.status_mgr.show_success(f"Stage moved to {angle:.2f}°")
+            self.log.info(f"Stage moved | angle={angle:.2f}°")
+            return
+        
+        # Closed Loop is starting!
+
+        self.status_mgr.show_message("Starting closed loop", timeout_ms=1500)
+
+        dialog = ClosedLoopDialog(self, max_iter=3)
+
+        thread = QtCore.QThread(self)
+        self.closed_loop = ClosedLoopController(
+            polarizer=self.polarizer,
+            powermeter=self.powermeter,
+            calibration=self.calibration
+        )
+
+        self.closed_loop.moveToThread(thread)
+
+        # -----------------------------
+        # Connections
+        # -----------------------------
+        thread.started.connect(
+            lambda: self.closed_loop.run(angle, self.selected_wavelength)
+        )
+
+        self.closed_loop.progress.connect(
+            lambda i, ang, Bt, Bm: self._update_closed_loop(dialog, i, ang, Bt, Bm)
+        )
+
+        self.closed_loop.finished.connect(
+            lambda ang: self._closed_loop_finished(dialog, ang, thread)
+        )
+
+        self.closed_loop.failed.connect(
+            lambda msg: self._closed_loop_failed(dialog, msg, thread)
+        )
+
+        self.closed_loop.finished.connect(thread.quit)
+        self.closed_loop.finished.connect(self.closed_loop.deleteLater)
+        thread.finished.connect(thread.deleteLater)
+
+        # -----------------------------
+        # Start
+        # -----------------------------
+        thread.start()
+        dialog.exec()
+       
 
     def _center_on_cursor_screen(self):
         screen = QtWidgets.QApplication.screenAt(QtGui.QCursor.pos())
@@ -540,6 +638,42 @@ class LaserPowerSetterWindow(QtWidgets.QMainWindow):
         dialog.button.clicked.disconnect()
         dialog.button.clicked.connect(dialog.accept)
         self.status_mgr.show_warning("Calibration cancelled")
+
+    def _update_closed_loop(self, dialog, i, angle, B_target, B_measured):
+        dialog.progress.setValue(i)
+
+        dialog.text.setText(
+            f"<b>Closed loop iteration {i}</b><br>"
+            f"Angle: {angle:.2f}°"
+        )
+
+        dialog.power_label.setText(
+            f"B target: {B_target*1e6:.2f} µW\n"
+            f"B measured: {B_measured*1e6:.2f} µW"
+        )
+
+        QtWidgets.QApplication.processEvents()
+
+    def _closed_loop_finished(self, dialog, angle, thread):
+        dialog.text.setText(
+            f"<b>Closed loop stabilized</b><br><br>"
+            f"Final angle: {angle:.2f}°"
+        )
+
+        dialog.progress.setValue(dialog.progress.maximum())
+
+        self.status_mgr.show_success("Closed loop stabilized")
+        self.log.info(f"Closed loop finished at angle {angle:.2f}°")
+
+        dialog.accept()
+
+    def _closed_loop_failed(self, dialog, message, thread):
+        QtWidgets.QMessageBox.critical(dialog, "Closed-loop error", message)
+
+        self.status_mgr.show_warning("Closed loop failed")
+        self.log.warning(f"Closed loop failed: {message}")
+
+        dialog.reject()
 
 
 def set_dark_mode():

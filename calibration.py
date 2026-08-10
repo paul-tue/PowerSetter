@@ -13,6 +13,8 @@ mpl_style(dark=True)
 class PolarizerCalibration:
     """
     Handles waveplate / laser power calibration.
+    Data from powermeter A: readings from PM placed at exit pupil
+    Data from powermeter B: readings from PM placed inside the optical system
     """
 
     def __init__(self, calibration_dir="./calibration_files", mode="in-vivo"):
@@ -21,7 +23,8 @@ class PolarizerCalibration:
         self.mode = mode
         self.wavelength = None
         self.calibration_data = None
-        self.fit_poly = None
+        self.fit_poly_a = None
+        self.fit_poly_b = None
         self.calibration_datetime = None
 
     # -------------------------------------------------
@@ -113,15 +116,15 @@ class PolarizerCalibration:
     # Fit handling
     # -------------------------------------------------
     def _build_fit(self, poly_order=6):
-        power, _, angle_deg = self.calibration_data
-        coeff = np.polyfit(angle_deg, power, poly_order)
-        self.fit_poly = np.poly1d(coeff)
+        power_a, power_b, angle_deg = self.calibration_data
+        self.fit_poly_a = np.poly1d(np.polyfit(angle_deg, power_a, poly_order))
+        self.fit_poly_b = np.poly1d(np.polyfit(angle_deg, power_b, poly_order))
 
     def angle_for_power(self, P_target):
-        if self.fit_poly is None:
+        if self.fit_poly_a is None:
             raise RuntimeError("Calibration not loaded")
 
-        roots = (self.fit_poly - P_target).roots
+        roots = (self.fit_poly_a - P_target).roots
         roots = roots[np.isreal(roots)].real
 
         valid = roots[(roots >= 0) & (roots <= 45)]
@@ -129,6 +132,27 @@ class PolarizerCalibration:
             raise ValueError("Target power outside calibrated range")
 
         return float(valid[0])
+    
+    def refine_angle_with_feedback(self, theta_init, B_target, B_measured, gain=0.5):
+        """
+        Small correction step based on local slope of B(theta).
+        """
+
+        # numerical derivative
+        dtheta = 0.1
+        slope = (
+            self.fit_poly_b(theta_init + dtheta) -
+            self.fit_poly_b(theta_init - dtheta)
+        ) / (2 * dtheta)
+
+        if abs(slope) < 1e-9:
+            return theta_init  # avoid instability
+
+        error = B_target - B_measured
+
+        delta_theta = gain * error / slope
+
+        return theta_init + delta_theta
 
     # -------------------------------------------------
     # Plot export (GUI-facing)
@@ -145,7 +169,7 @@ class PolarizerCalibration:
         Returns path to image file.
         """
 
-        if self.calibration_data is None or self.fit_poly is None:
+        if self.calibration_data is None or self.fit_poly_a is None:
             raise RuntimeError("Calibration not loaded")
 
         power, _, angle_deg = self.calibration_data
@@ -158,7 +182,7 @@ class PolarizerCalibration:
             )
         #with plt.xkcd(scale=1.0, length=100, randomness=2):
         plt.figure(figsize=(9, 6))
-        plt.plot(theta_fine, self.fit_poly(theta_fine) * 1e3, "-", color="tab:orange", label="fit of calibration")
+        plt.plot(theta_fine, self.fit_poly_a(theta_fine) * 1e3, "-", color="tab:orange", label="fit of calibration")
         plt.plot(angle_deg, power * 1e3, "o", color="tab:green", markersize=4, label="calibration data")
 
         if P_target != None:
@@ -185,7 +209,7 @@ class PolarizerCalibration:
         plt.xticks(np.arange(0, 50, 5))
         plt.grid(linewidth=0.5)
         plt.xlim(0, 46)
-        plt.ylim(0, np.max(self.calibration_data[0]*1e3)+0.1*np.max(self.calibration_data[0]*1e3))
+        plt.ylim(0, 1.1*np.max(self.calibration_data[0]*1e3))
         plt.legend()
         plt.tight_layout()
         plt.savefig(output_path, dpi=dpi)
