@@ -12,6 +12,7 @@ class Polarizer:
         --> performs homing if not already homed!
         1 step equals ~0.000521° 
         """
+        self._closed = False
         self.serial_number = "27004343"
         self.step_conversion = 360 / 691071
         connected_devices = Thorlabs.list_kinesis_devices()
@@ -25,6 +26,10 @@ class Polarizer:
             self.polarizer.blink()
         except Thorlabs.ThorlabsError:
             raise Thorlabs.ThorlabsError("The device was probably opened before, please try to close it")
+        # registered before the homing check, which used to return early and
+        # leave an already homed stage without a close hook
+        atexit.register(self.close)
+
         homing_performed = self.polarizer.is_homed()
         if homing_performed:
             print(f"Stages are already homed, aborting homing procedure...")
@@ -35,7 +40,6 @@ class Polarizer:
             self.polarizer.wait_for_home()
             print(f"Moving back to zero degree position ...")
             self.to_zero()
-        atexit.register(self.close)
 
     def move_to(self, target_deg: float = 0) -> None:
         """
@@ -122,7 +126,10 @@ class Polarizer:
     def close(self) -> None:
         """
         Close the connection to the stage
-        
+
+        Does nothing when the connection is already closed, so that the window
+        close handler and the atexit hook together close it exactly once.
+
         Parameters
         ----------
         :param: None
@@ -131,4 +138,7 @@ class Polarizer:
         ----------
         :return: None
         """
+        if self._closed:
+            return
+        self._closed = True
         self.polarizer.close()

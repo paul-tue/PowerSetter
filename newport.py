@@ -30,6 +30,7 @@ class Newport_2936R():
         # Passive bookkeeping only, nothing here changes what is sent to the
         # meter. It answers the question "what state was the instrument in when
         # this query timed out?", which the raw error message cannot.
+        self._closed = False
         self._selected_channel = None
         self._ds_enabled = False
         self._last_command_at = 0.0
@@ -96,15 +97,27 @@ class Newport_2936R():
         """
         Closes the device
 
+        Does nothing when the connection is already closed, so that the window
+        close handler and the atexit hook together still uninitialise the
+        driver exactly once.
+
         Returns
         ------------
         None
         """
+        if self._closed or not hasattr(self, "lib"):
+            return
+        self._closed = True
+
         status = self.lib.newp_usb_uninit_system()  # closes the units
-        if status == 0:
-            raise CommandError()
+        # every other call into this dll reports success as 0, and this one
+        # used to raise on success, which aborted the rest of the shutdown
+        if status != 0:
+            SESSION_LOG.warning(
+                f"Closing the powermeter connection reported status {status}")
         else:
-            print('Closed the newport device connection.')
+            SESSION_LOG.info("Closed the newport device connection")
+        print('Closed the newport device connection.')
 
 
     def get_instrument_list(self):

@@ -466,17 +466,50 @@ class LaserPowerSetterWindow(QtWidgets.QMainWindow):
     # Application close handling
     # ------------------------------------------------------------------
     def closeEvent(self, event):
+        answer = QtWidgets.QMessageBox.question(
+            self,
+            "Quit",
+            "Do you want to quit the application?",
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+            QtWidgets.QMessageBox.No
+        )
+
+        if answer != QtWidgets.QMessageBox.Yes:
+            self.log.info("Quitting cancelled by user")
+            event.ignore()
+            return
+
         self.log.info("Application closed by user")
-        try:
-            if self.powermeter:
-                self.powermeter.close_device()
-            if self.polarizer:
-                self.polarizer.close()
-        except Exception as e:
-            self._error(f"<b>Error occured during hardware shutdown:</b></br>{e}")
-            self.log.warning(f"Error occured during hardware shutdown: {e}")
+        self._shutdown_hardware()
         logging.shutdown()
         event.accept()
+
+    def _shutdown_hardware(self):
+        """
+        Closes both instruments, each independently of the other.
+
+        They used to share one try block, so the powermeter raising on the way
+        out meant the rotational stage was never closed at all. Both close
+        methods do nothing if the connection is already closed, so the atexit
+        hooks that run afterwards do not close anything a second time.
+        """
+        for name, device, close_method in (
+                ("powermeter", self.powermeter, "close_device"),
+                ("rotational stage", self.polarizer, "close")):
+
+            if device is None:
+                continue
+
+            try:
+                getattr(device, close_method)()
+                self.log.info(f"Closed the connection to the {name}")
+            except Exception as e:
+                self.log.warning(f"Error while closing the {name}: {e}")
+                self._error(
+                    f"<b>Could not close the {name} properly:</b><br>{e}<br><br>"
+                    f"<i>If the next start cannot find the device, "
+                    f"unplug and reconnect it.</i>"
+                )
 
     # ------------------------------------------------------------------
     # Helpers
