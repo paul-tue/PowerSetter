@@ -10,7 +10,7 @@ from calibration import PolarizerCalibration
 from closed_loop_controller import ClosedLoopController
 from closed_loop_dialog import ClosedLoopDialog
 from polarizer import Polarizer
-from newport import Newport_2936R
+from newport import Newport_2936R, CommandError
 from calibration_dialog import CalibrationDialog
 from calibration_worker import CalibrationWorker
 from logger import PowerControlLogger
@@ -138,7 +138,7 @@ class LaserPowerSetterWindow(QtWidgets.QMainWindow):
                 self.log.warning(f"Powermeter did not answer *IDN?: {e}")
             self.status_mgr.pm_connected(True)
             self.status_mgr.show_success("Powermeter connected")
-        except (ConnectionError, OSError) as e:
+        except (ConnectionError, OSError, CommandError) as e:
             self.status_mgr.pm_connected(False)
             self.log.warning(f"Powermeter could not be connected: {e}")
             powermeter = None

@@ -230,45 +230,53 @@ class Newport_2936R():
         return answer
 
 
-    def write(self, command_string: str) -> None:
+    def write(self, command_string: str, attempts: int = 3) -> None:
         """
         Write a string to the device
 
+        The device applies back pressure when commands are sent in quick
+        succession and now and then does not accept one within the write
+        timeout of the driver. This used to be swallowed, so a calibration
+        could carry on with an instrument that had never been told to start
+        acquiring and record a power of zero. The command is repeated instead,
+        which is safe because every command used here only sets state and can
+        be sent twice without harm.
+
         :param str command_string: Name of the string to be sent. Check manual for available commands
-        :raise CommandError: command string not found or connection issue
+        :param int attempts: how often to repeat a command the device does not accept
+        :raise CommandError: the device accepted none of the attempts
         :return: None
         """
         command = create_string_buffer(command_string.encode("utf-8"))
         length = c_ulong(sizeof(command))
         cdevice_id = c_long(self.device_id)
 
-        context = self._context()
-        t_send = time.perf_counter()
-        status = self.lib.newp_usb_send_ascii(
-            cdevice_id, byref(command), length)
-        send_ms = (time.perf_counter() - t_send) * 1e3
+        for attempt in range(1, attempts + 1):
+            context = self._context()
+            t_send = time.perf_counter()
+            status = self.lib.newp_usb_send_ascii(
+                cdevice_id, byref(command), length)
+            send_ms = (time.perf_counter() - t_send) * 1e3
+            self._stats["write"] += 1
 
-        self._stats["write"] += 1
-        self._track_command(command_string)
-
-        try:
-            if status != 0:
-                self._stats["write_fail"] += 1
-                DEVICE_LOG.warning(
-                    f"WRITE | FAIL | {send_ms:7.1f} ms | send_status={status} | "
-                    f"{context} | {command_string!r}")
-                # this error is swallowed below, but a dropped command
-                # desynchronises everything after it, so make it visible
-                SESSION_LOG.warning(
-                    f"Powermeter did not accept command {command_string!r} "
-                    f"(send status {status}, {context})")
-                raise CommandError(
-                    'Connection error or something apperars to be wrong with your command string')
-            else:
+            if status == 0:
+                # only now, a command the device refused changed nothing
+                self._track_command(command_string)
                 DEVICE_LOG.debug(
                     f"WRITE | ok   | {send_ms:7.1f} ms | {context} | {command_string!r}")
-        except CommandError as e:
-            print(e)
+                return
+
+            self._stats["write_fail"] += 1
+            DEVICE_LOG.warning(
+                f"WRITE | FAIL | {send_ms:7.1f} ms | send_status={status} | "
+                f"attempt {attempt}/{attempts} | {context} | {command_string!r}")
+
+        SESSION_LOG.warning(
+            f"Powermeter did not accept command {command_string!r} in "
+            f"{attempts} attempts, giving up")
+        raise CommandError(
+            'Connection error or something apperars to be wrong with your '
+            f'command string: {command_string!r} was not accepted')
 
 
     def _wavelength_limits_for_current_channel(self) -> tuple:
