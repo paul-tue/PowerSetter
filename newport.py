@@ -151,14 +151,14 @@ class Newport_2936R():
             return
         self._closed = True
 
-        status = self.lib.newp_usb_uninit_system()  # closes the units
-        # every other call into this dll reports success as 0, and this one
-        # used to raise on success, which aborted the rest of the shutdown
-        if status != 0:
-            SESSION_LOG.warning(
-                f"Closing the powermeter connection reported status {status}")
-        else:
-            SESSION_LOG.info("Closed the newport device connection")
+        # The return value is deliberately not checked. Unlike the rest of this
+        # dll, newp_usb_uninit_system reports no status, and ctypes assumes a
+        # c_int return for a function that sets none, so what comes back is
+        # whatever the return register happened to hold: an address sized
+        # number such as 0x0BB74E30 that says nothing about the call.
+        self.lib.newp_usb_uninit_system()  # closes the units
+
+        SESSION_LOG.info("Closed the newport device connection")
         print('Closed the newport device connection.')
 
 
