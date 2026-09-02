@@ -29,7 +29,7 @@ class Newport_2936R():
         self._selected_channel = None
         self._ds_enabled = False
         self._stats = {"write": 0, "write_fail": 0, "ask": 0, "ask_fail": 0,
-                       "retry": 0, "stale_bytes": 0}
+                       "reread": 0, "stale_bytes": 0}
         self._read_latencies = []
 
         # wavelength limits per channel, filled on first use, see
@@ -121,56 +121,21 @@ class Newport_2936R():
             print(e)
 
 
-    def ask(self, query_string, attempts: int = 3) -> str:
+    def ask(self, query_string, reads: int = 3) -> str:
         """
         Write a query and read the response from the device
 
-        The device does not always answer within the read timeout of the
-        driver. A missed answer used to abort whatever was running, which for a
-        calibration meant throwing away several minutes of measurements, so the
-        query is repeated a few times before giving up.
+        The device regularly answers just after the one second read timeout of
+        the driver has expired, measured between 9 and 138 ms too late against
+        a budget of 1200 ms. A single read therefore gives up on an answer that
+        is already on its way. The read is repeated rather than the query,
+        because that answer belongs to the query that was sent and normally
+        turns up on the second read within about a tenth of a second.
 
         :param query_string: Check Manual for commands, ex '*IDN?'
-        :param int attempts: how often to repeat an unanswered query
+        :param int reads: how many read timeouts to wait for the answer
         :return: the answer of the device
-        :raise CommandError: the device did not answer any of the attempts
-        """
-        for attempt in range(1, attempts + 1):
-            try:
-                answer = self._ask_once(query_string)
-            except CommandError:
-                if attempt == attempts:
-                    SESSION_LOG.warning(
-                        f"Powermeter did not answer {query_string!r} in "
-                        f"{attempts} attempts, giving up")
-                    raise
-                # The answer may still turn up after the timeout. Left in place
-                # it would be picked up as the answer to the next query and
-                # shift every following reading by one, so drop it first.
-                discarded, _ = self._flush_input()
-                self._stats["retry"] += 1
-                DEVICE_LOG.warning(
-                    f"RETRY | attempt {attempt}/{attempts} for {query_string!r} "
-                    f"got no answer, discarded {discarded} late bytes")
-                continue
-
-            if attempt > 1:
-                # A repeated query can be answered twice, once for the attempt
-                # that timed out and once for the repeat. Both carry the same
-                # value, but the spare one would be read as the answer to the
-                # next query, so it has to go.
-                duplicate, _ = self._flush_input()
-                if duplicate:
-                    DEVICE_LOG.warning(
-                        f"RESYNC | discarded {duplicate} duplicate bytes after "
-                        f"repeating {query_string!r}")
-
-            return answer
-
-
-    def _ask_once(self, query_string: str) -> str:
-        """
-        A single query and response cycle, see ask() for the retrying version.
+        :raise CommandError: no answer arrived within all of the read attempts
         """
         query = create_string_buffer(query_string.encode("utf-8"))
         leng = c_ulong(sizeof(query))
@@ -189,38 +154,65 @@ class Newport_2936R():
             DEVICE_LOG.warning(
                 f"ASK   | FAIL@send | send={send_ms:7.1f} ms | send_status={status} | "
                 f"{context} | {query_string!r}")
+            SESSION_LOG.warning(
+                f"Powermeter did not accept the query {query_string!r}")
             raise CommandError(
                 'Something apperars to be wrong with your query string')
 
         time.sleep(0.2)
+
         response = create_string_buffer(b'\x00' * 1024)
         leng = c_ulong(1024)
         read_bytes = c_ulong()
-        t_read = time.perf_counter()
-        status = self.lib.newp_usb_get_ascii(
-            cdevice_id, byref(response), leng, byref(read_bytes))
-        read_ms = (time.perf_counter() - t_read) * 1e3
-        if status != 0:
+
+        # read_ms is the total time waited for the answer, across all reads
+        read_ms = 0.0
+        answered = False
+
+        for attempt in range(1, reads + 1):
+            t_read = time.perf_counter()
+            status = self.lib.newp_usb_get_ascii(
+                cdevice_id, byref(response), leng, byref(read_bytes))
+            read_ms += (time.perf_counter() - t_read) * 1e3
+
+            if status == 0 and read_bytes.value > 0:
+                answered = True
+                break
+
+            if attempt < reads:
+                self._stats["reread"] += 1
+                DEVICE_LOG.warning(
+                    f"REREAD | no answer to {query_string!r} after "
+                    f"{read_ms:7.1f} ms, waiting again | attempt {attempt + 1}/{reads}")
+
+        if not answered:
             self._stats["ask_fail"] += 1
             DEVICE_LOG.warning(
                 f"ASK   | FAIL@read | send={send_ms:7.1f} ms read={read_ms:7.1f} ms | "
                 f"read_status={status} read_bytes={read_bytes.value} | "
                 f"{context} | {query_string!r}")
+            SESSION_LOG.warning(
+                f"Powermeter did not answer {query_string!r} in {read_ms:.0f} ms, "
+                f"giving up")
+            # an answer arriving even later would be taken for the answer to
+            # the next query, so do not leave it in the buffer
+            self._flush_input()
             raise CommandError(
                 'Connection error or Something apperars to be wrong with your query string')
-        else:
-            raw = response.value[0:read_bytes.value]
-            try:
-                answer = raw.decode().rstrip('\r\n')
-            except UnicodeDecodeError:
-                # undecodable bytes mean command and answer ran out of step,
-                # raised as a CommandError so that ask() resynchronises and
-                # tries again instead of failing outright
-                DEVICE_LOG.warning(
-                    f"ASK   | GARBAGE   | send={send_ms:7.1f} ms read={read_ms:7.1f} ms | "
-                    f"raw={raw!r} | {context} | {query_string!r}")
-                raise CommandError(
-                    'Connection error or Something apperars to be wrong with your query string')
+
+        raw = response.value[0:read_bytes.value]
+        try:
+            answer = raw.decode().rstrip('\r\n')
+        except UnicodeDecodeError:
+            # undecodable bytes mean command and answer ran out of step
+            DEVICE_LOG.warning(
+                f"ASK   | GARBAGE   | send={send_ms:7.1f} ms read={read_ms:7.1f} ms | "
+                f"raw={raw!r} | {context} | {query_string!r}")
+            SESSION_LOG.warning(
+                f"Powermeter returned undecodable data for {query_string!r}: {raw!r}")
+            self._flush_input()
+            raise CommandError(
+                'Connection error or Something apperars to be wrong with your query string')
 
         self._read_latencies.append(read_ms)
         DEVICE_LOG.debug(
@@ -651,7 +643,7 @@ class Newport_2936R():
             f"Powermeter link summary {label} | "
             f"writes={self._stats['write']} (failed {self._stats['write_fail']}) | "
             f"queries={self._stats['ask']} (failed {self._stats['ask_fail']}) | "
-            f"retries={self._stats['retry']} | "
+            f"extra reads={self._stats['reread']} | "
             f"late bytes discarded={self._stats['stale_bytes']} | "
             f"read latency {latency}")
 
