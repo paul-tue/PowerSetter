@@ -1,4 +1,5 @@
 from ctypes import *
+from pathlib import Path
 import atexit
 import logging
 import threading
@@ -16,6 +17,43 @@ class CommandError(Exception):
     """
     The function in the usbdll.dll was not sucessfully evaluated
     """
+
+
+def find_usb_library() -> str:
+    """
+    Locates usbdll.dll.
+
+    The path used to be "./usbdll.dll", which is relative to the working
+    directory and therefore only correct when the application is started from
+    the folder holding the library. A bundled application started by double
+    clicking looks in the folder of the executable, found nothing, and quit
+    before its window appeared.
+
+    Returns
+    ------------
+    :return str: full path of the library
+    :raise FileNotFoundError: none of the known locations holds the library
+    """
+    candidates = []
+
+    bundle = getattr(sys, "_MEIPASS", None)
+    if bundle:
+        # unpacked here when shipped with --add-binary "usbdll.dll;."
+        candidates.append(Path(bundle) / "usbdll.dll")
+        # or placed next to the executable afterwards
+        candidates.append(Path(sys.executable).resolve().parent / "usbdll.dll")
+
+    candidates.append(Path(__file__).resolve().parent / "usbdll.dll")
+    candidates.append(
+        Path("C:/Program Files/Newport/Newport USB Driver/Bin/usbdll.dll"))
+
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+
+    raise FileNotFoundError(
+        "usbdll.dll was not found. Looked in: "
+        + ", ".join(str(c) for c in candidates))
 
 class Newport_2936R():
     """
@@ -43,13 +81,17 @@ class Newport_2936R():
         self._wavelength_limits = {}
 
         try:
-            self.LIBNAME = "./usbdll.dll" #"C:/Program Files/Newport/Newport USB Driver/Bin/usbdll.dll"
+            self.LIBNAME = find_usb_library()
             self.lib = windll.LoadLibrary(self.LIBNAME)
             self.product_id = 0xCEC7
             atexit.register(self.close_device)
-        except WindowsError as e:
-            print(e)
-            sys.exit(1)
+        except OSError as e:
+            # raised, not exited on: the caller turns this into a warning and
+            # carries on without a powermeter. Quitting here killed the
+            # application before its window was ever shown, and with the
+            # console suppressed the message went nowhere.
+            SESSION_LOG.warning(f"Could not load the Newport usb driver: {e}")
+            raise
 
         self.open_device_with_product_id()
         # here instrument[0] is the device id, [1] is the model number and [2] is the serial number
@@ -78,19 +120,19 @@ class Newport_2936R():
         cproductid = c_int(self.product_id)
         useusbaddress = c_bool(1)  # We will only use deviceids or addresses
         num_devices = c_int()
-        try:
-            status = self.lib.newp_usb_open_devices(
-                cproductid, useusbaddress, byref(num_devices))
 
-            if status != 0:
-                self.status = 'Not Connected'
-                raise CommandError("Make sure the device is properly connected")
-            else:
-                #print('Number of devices connected: ' + str(num_devices.value) + ' device/devices')
-                self.status = 'Connected'
-        except CommandError as e:
-            print(e)
-            sys.exit(1)
+        status = self.lib.newp_usb_open_devices(
+            cproductid, useusbaddress, byref(num_devices))
+
+        # the error is raised, not exited on, so that the application can go on
+        # without a powermeter instead of disappearing without a message
+        if status != 0:
+            self.status = 'Not Connected'
+            raise CommandError(
+                "Make sure the powermeter is switched on and connected")
+
+        #print('Number of devices connected: ' + str(num_devices.value) + ' device/devices')
+        self.status = 'Connected'
 
 
     def close_device(self) -> None:
@@ -125,18 +167,18 @@ class Newport_2936R():
         arInstrumentsModel = c_int()
         arInstrumentsSN = c_int()
         nArraySize = c_int()
-        try:
-            status = self.lib.GetInstrumentList(byref(arInstruments), byref(arInstrumentsModel), byref(arInstrumentsSN),
-                                                byref(nArraySize))
-            if status != 0:
-                raise CommandError('Cannot get the instrument_list')
-            else:
-                instrument_list = [arInstruments.value,
-                                   arInstrumentsModel.value, arInstrumentsSN.value]
-                print('Arrays of Device IDs: Model numbers: Serial Numbers: ' + str(instrument_list))
-                return instrument_list
-        except CommandError as e:
-            print(e)
+
+        status = self.lib.GetInstrumentList(byref(arInstruments), byref(arInstrumentsModel), byref(arInstrumentsSN),
+                                            byref(nArraySize))
+        # swallowing this returned None, which then failed to unpack into the
+        # device id with a TypeError the caller does not handle
+        if status != 0:
+            raise CommandError('Cannot get the instrument_list')
+
+        instrument_list = [arInstruments.value,
+                           arInstrumentsModel.value, arInstrumentsSN.value]
+        print('Arrays of Device IDs: Model numbers: Serial Numbers: ' + str(instrument_list))
+        return instrument_list
 
 
     def ask(self, query_string, reads: int = 3) -> str:
