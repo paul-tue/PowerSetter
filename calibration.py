@@ -57,7 +57,6 @@ class PolarizerCalibration:
             polarizer.move_to(step)
             time.sleep(1)
 
-            self.log.info(f"Step {i + 1}/{total_steps} | angle={step}° | reading A")
             try:
                 _, power_a, _ = powermeter.read_buffer(
                     channel="A", buff_size=300, wavelength=wavelength
@@ -73,7 +72,6 @@ class PolarizerCalibration:
 
             time.sleep(0.5)
 
-            self.log.info(f"Step {i + 1}/{total_steps} | angle={step}° | reading B")
             try:
                 _, power_b, _ = powermeter.read_buffer(
                     channel="B", buff_size=300, wavelength=wavelength

@@ -33,10 +33,6 @@ class ClosedLoopController(QtCore.QObject):
 
         for i in range(self.max_iter):
 
-            self.log.info(
-                f"Closed loop iteration {i + 1}/{self.max_iter} | "
-                f"angle={angle:.2f}° | reading B"
-            )
             try:
                 _, B_measured, _ = self.powermeter.read_buffer(
                     channel="B",
