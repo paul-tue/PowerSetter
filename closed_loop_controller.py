@@ -92,20 +92,25 @@ class ClosedLoopController(QtCore.QObject):
             if self._abort_requested(angle):
                 return
 
-            if B_measured < 300e-9:
-                self.log.warning(
-                    f"Closed loop aborted | signal too low | "
-                    f"B={B_measured * 1e9:.1f} nW at {angle:.2f}°"
-                )
-                self.powermeter.log_summary("closed loop, signal too low")
-                self.failed.emit("Powermeter signal too low")
-                return
-
             if self._B_target is None:
                 self._B_target = self.calibration.fit_poly_b(angle)
 
             B_target = self._B_target
             error = B_target - B_measured
+
+            # A reading far below target means the beam is blocked or the
+            # sensor sees nothing. Correcting for it would drive the waveplate
+            # towards zero degrees, which is maximum power, so stop instead.
+            if B_measured < 0.5 * B_target:
+                self.log.warning(
+                    f"Closed loop aborted | signal too low | "
+                    f"B measured={B_measured * 1e6:.3f} uW against a target of "
+                    f"{B_target * 1e6:.3f} uW at {angle:.2f}°"
+                )
+                self.powermeter.log_summary("closed loop, signal too low")
+                self.failed.emit(
+                    "Powermeter signal too low! Make sure powermeter B receives light")
+                return
 
             # emit progress BEFORE correction
             self.progress.emit(i + 1, angle, B_target, B_measured)
