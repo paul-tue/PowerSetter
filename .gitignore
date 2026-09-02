@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+
+# PyInstaller output
+build/
+dist/
+*.spec
+
+# runtime output
+logs/
+calibration_files/
