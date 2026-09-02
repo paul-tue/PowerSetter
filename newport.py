@@ -21,6 +21,10 @@ class Newport_2936R():
     """
     Class for using Newport powermeters
     """
+
+    # Minimum gap between two commands, see _pace()
+    MIN_COMMAND_INTERVAL = 0.05
+
     def __init__(self):
         # ---- diagnostics ----
         # Passive bookkeeping only, nothing here changes what is sent to the
@@ -28,6 +32,7 @@ class Newport_2936R():
         # this query timed out?", which the raw error message cannot.
         self._selected_channel = None
         self._ds_enabled = False
+        self._last_command_at = 0.0
         self._stats = {"write": 0, "write_fail": 0, "ask": 0, "ask_fail": 0,
                        "reread": 0, "stale_bytes": 0}
         self._read_latencies = []
@@ -145,10 +150,12 @@ class Newport_2936R():
         # state at the moment of the query, not after it failed
         context = self._context()
 
+        self._pace()
         t_send = time.perf_counter()
         status = self.lib.newp_usb_send_ascii(
             self.device_id, byref(query), leng)
         send_ms = (time.perf_counter() - t_send) * 1e3
+        self._last_command_at = time.monotonic()
         if status != 0:
             self._stats["ask_fail"] += 1
             DEVICE_LOG.warning(
@@ -245,10 +252,12 @@ class Newport_2936R():
 
         for attempt in range(1, attempts + 1):
             context = self._context()
+            self._pace()
             t_send = time.perf_counter()
             status = self.lib.newp_usb_send_ascii(
                 cdevice_id, byref(command), length)
             send_ms = (time.perf_counter() - t_send) * 1e3
+            self._last_command_at = time.monotonic()
             self._stats["write"] += 1
 
             if status == 0:
@@ -608,6 +617,22 @@ class Newport_2936R():
             self._selected_channel = {"1": "A", "2": "B"}.get(cmd[-1], "?")
         elif "DS:EN" in cmd:
             self._ds_enabled = cmd.endswith("1")
+
+    def _pace(self) -> None:
+        """
+        Keeps a minimum gap between two commands.
+
+        The device drops commands when they arrive faster than it can take
+        them. The six commands that set up a measurement used to go out within
+        a few milliseconds and their send times climbed through the burst, from
+        a tenth of a millisecond to 85 ms and then to the full one second write
+        timeout, after which the following query could take more than three
+        seconds to answer. Only bursts pay for this, a command that already
+        follows a pause is not delayed.
+        """
+        waiting = self.MIN_COMMAND_INTERVAL - (time.monotonic() - self._last_command_at)
+        if waiting > 0:
+            time.sleep(waiting)
 
     def _context(self) -> str:
         """

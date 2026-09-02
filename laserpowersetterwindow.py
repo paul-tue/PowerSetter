@@ -526,14 +526,17 @@ class LaserPowerSetterWindow(QtWidgets.QMainWindow):
             calibration=self.calibration
         )
 
+        self.closed_loop.configure(angle, self.selected_wavelength)
         self.closed_loop.moveToThread(thread)
 
         # -----------------------------
         # Connections
         # -----------------------------
-        thread.started.connect(
-            lambda: self.closed_loop.run(angle, self.selected_wavelength)
-        )
+        # run must be the bound method of the moved object. Connecting a lambda
+        # here would run the loop in the thread that made the connection, which
+        # is the GUI thread, and the dialog would stay unpainted until the loop
+        # gave the event loop a chance to run.
+        thread.started.connect(self.closed_loop.run)
 
         self.closed_loop.progress.connect(
             lambda i, ang, Bt, Bm: self._update_closed_loop(dialog, i, ang, Bt, Bm)
@@ -547,7 +550,18 @@ class LaserPowerSetterWindow(QtWidgets.QMainWindow):
             lambda msg: self._closed_loop_failed(dialog, msg, thread)
         )
 
-        self.closed_loop.finished.connect(thread.quit)
+        self.closed_loop.aborted.connect(
+            lambda ang: self._closed_loop_aborted(dialog, ang, thread)
+        )
+
+        dialog.abort_button.clicked.connect(
+            lambda: self._request_closed_loop_abort(dialog)
+        )
+
+        for signal in (self.closed_loop.finished,
+                       self.closed_loop.failed,
+                       self.closed_loop.aborted):
+            signal.connect(thread.quit)
         self.closed_loop.finished.connect(self.closed_loop.deleteLater)
         thread.finished.connect(thread.deleteLater)
 
@@ -661,7 +675,35 @@ class LaserPowerSetterWindow(QtWidgets.QMainWindow):
             f"B measured: {B_measured*1e6:.2f} µW"
         )
 
-        QtWidgets.QApplication.processEvents()
+    def _request_closed_loop_abort(self, dialog):
+        """
+        Abort button: stop the stage at once, then ask the loop to stop.
+
+        The loop is inside a measurement that takes seconds, so it cannot react
+        immediately. The stage is therefore stopped from here rather than by
+        the loop, and the dialog stays open until the loop confirms.
+        """
+        self.log.warning("Closed loop abort requested by user")
+        dialog.abort_button.setEnabled(False)
+        dialog.text.setText(
+            "<b>Aborting...</b><br>Stage stopped, waiting for the "
+            "running measurement to finish."
+        )
+
+        try:
+            self.polarizer.stop()
+        except Exception as e:
+            self.log.error(f"Could not stop the rotational stage: {e}")
+            self._error(f"<b>Could not stop the rotational stage:</b><br>{e}")
+
+        if self.closed_loop is not None:
+            self.closed_loop.abort()
+
+    def _closed_loop_aborted(self, dialog, angle, thread):
+        self.status_mgr.show_warning("Closed loop aborted")
+        self.log.warning(f"Closed loop aborted at angle {angle:.2f}°")
+        self._update_lcd_number(angle)
+        dialog.done(QtWidgets.QDialog.Rejected)
 
     def _closed_loop_finished(self, dialog, angle, thread):
         dialog.text.setText(
@@ -682,7 +724,8 @@ class LaserPowerSetterWindow(QtWidgets.QMainWindow):
         self.status_mgr.show_warning("Closed loop failed")
         self.log.warning(f"Closed loop failed: {message}")
 
-        dialog.reject()
+        # done() and not reject(), which the dialog uses to request an abort
+        dialog.done(QtWidgets.QDialog.Rejected)
 
 
 def set_dark_mode():

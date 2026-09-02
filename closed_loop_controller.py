@@ -6,6 +6,7 @@ import numpy as np
 class ClosedLoopController(QtCore.QObject):
     finished = QtCore.pyqtSignal(float)
     failed = QtCore.pyqtSignal(str)
+    aborted = QtCore.pyqtSignal(float)
 
     # iteration, angle, B_target, B_measured
     progress = QtCore.pyqtSignal(int, float, float, float)
@@ -20,10 +21,42 @@ class ClosedLoopController(QtCore.QObject):
         self.max_iter = 3
         self.tol = 0.005
         self._B_target = None
+        self._abort = False
+        self.start_angle = 0.0
+        self.wavelength = None
         self.log = logging.getLogger("PowerControl")
 
-    def run(self, start_angle, wavelength):
-        angle = float(start_angle)
+    def configure(self, start_angle, wavelength):
+        """
+        Sets what the next run() works on.
+
+        run() takes no arguments so that it can be connected directly to
+        QThread.started. Connecting a lambda there instead would run the loop
+        in the thread that made the connection, which is the GUI thread.
+        """
+        self.start_angle = float(start_angle)
+        self.wavelength = wavelength
+        self._abort = False
+
+    def abort(self):
+        """
+        Asks the loop to stop. Called from the GUI thread, so it only sets a
+        flag; the loop checks it between steps. Stopping the stage is done by
+        the caller, which must not wait for the loop to notice.
+        """
+        self._abort = True
+
+    def _abort_requested(self, angle) -> bool:
+        if not self._abort:
+            return False
+        self.log.warning(f"Closed loop aborted by user | angle={angle:.2f}°")
+        self.powermeter.log_summary(f"closed loop aborted at {angle:.2f}deg")
+        self.aborted.emit(angle)
+        return True
+
+    def run(self):
+        angle = self.start_angle
+        wavelength = self.wavelength
         self._B_target = None
 
         self.log.info(
@@ -32,6 +65,9 @@ class ClosedLoopController(QtCore.QObject):
         self.powermeter.reset_stats()
 
         for i in range(self.max_iter):
+
+            if self._abort_requested(angle):
+                return
 
             try:
                 _, B_measured, _ = self.powermeter.read_buffer(
@@ -50,6 +86,10 @@ class ClosedLoopController(QtCore.QObject):
                 self.powermeter.log_summary(
                     f"closed loop aborted at {angle:.2f}deg")
                 self.failed.emit(f"Powermeter read failed: {e}")
+                return
+
+            # a read takes seconds, so check again before acting on it
+            if self._abort_requested(angle):
                 return
 
             if B_measured < 300e-9:
@@ -91,6 +131,11 @@ class ClosedLoopController(QtCore.QObject):
             self.log.info(
                 f"Closed loop correction | {angle:.2f}° -> {new_angle:.2f}°"
             )
+
+            # last check before touching the stage, an abort here has already
+            # stopped it and moving again would undo that
+            if self._abort_requested(angle):
+                return
 
             self.polarizer.move_to(new_angle)
             angle = new_angle

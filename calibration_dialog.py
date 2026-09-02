@@ -13,7 +13,7 @@ class CalibrationDialog(QtWidgets.QDialog):
             "&bull; Powermeter A (wand-style sensor) is installed in the correct setup<br>"
             "&bull; Setup is protected from any straylight<br>"
             "&bull; <b>Laser is set to the selected wavelength</b><br><br>"
-            "This calibration will take roughly <b>5 minutes</b>.\n"
+            "This calibration will take roughly <b>3 minutes</b>.\n"
             "Any change to illumination can have an impact on the calibration accuracy!\n\n"
             "When ready, press <i>Start</i> to begin calibration."
         )
