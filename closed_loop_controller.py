@@ -20,6 +20,8 @@ class ClosedLoopController(QtCore.QObject):
 
         self.max_iter = 3
         self.tol = 0.005
+        # largest angle change a single correction may make, see run()
+        self.max_step_deg = 2.0
         self._B_target = None
         self._abort = False
         self.start_angle = 0.0
@@ -128,10 +130,37 @@ class ClosedLoopController(QtCore.QObject):
                 self.finished.emit(angle)
                 return
 
-            new_angle = self.calibration.refine_angle_with_feedback(
+            proposed = self.calibration.refine_angle_with_feedback(
                 angle, B_target, B_measured
             )
-            new_angle = float(np.clip(new_angle, 0, 45))
+            step = proposed - angle
+
+            # A correction that is not a number would pass every comparison
+            # below and reach the stage as a target position, so it is caught
+            # here rather than clamped.
+            if not np.isfinite(step):
+                self.log.error(
+                    f"Closed loop aborted | correction is not a number | "
+                    f"angle={angle:.2f}° | B target={B_target * 1e6:.3f} uW | "
+                    f"B measured={B_measured * 1e6:.3f} uW"
+                )
+                self.powermeter.log_summary("closed loop, invalid correction")
+                self.failed.emit("Closed loop could not compute a correction")
+                return
+
+            # No single correction may move the waveplate far. The check above
+            # bounds how wrong a reading may be, not how far acting on it moves
+            # the stage, and the correction points towards zero degrees, which
+            # is maximum power. Real corrections are hundredths of a degree.
+            if abs(step) > self.max_step_deg:
+                self.log.warning(
+                    f"Closed loop correction of {step:+.2f}° exceeds the "
+                    f"{self.max_step_deg:.1f}° limit and was clamped | "
+                    f"angle={angle:.2f}°"
+                )
+                step = float(np.clip(step, -self.max_step_deg, self.max_step_deg))
+
+            new_angle = float(np.clip(angle + step, 0, 45))
 
             self.log.info(
                 f"Closed loop correction | {angle:.2f}° -> {new_angle:.2f}°"
