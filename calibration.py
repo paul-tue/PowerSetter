@@ -1,5 +1,6 @@
 from pathlib import Path
 from datetime import datetime
+import logging
 import shutil
 import time
 import numpy as np
@@ -26,6 +27,7 @@ class PolarizerCalibration:
         self.fit_poly_a = None
         self.fit_poly_b = None
         self.calibration_datetime = None
+        self.log = logging.getLogger("PowerControl")
 
     # -------------------------------------------------
     # Calibration recording
@@ -40,6 +42,12 @@ class PolarizerCalibration:
 
         total_steps = len(rotate_steps)
 
+        powermeter.reset_stats()
+        self.log.info(
+            f"Calibration recording started | {wavelength} nm | "
+            f"mode: {self.mode} | {total_steps} steps"
+        )
+
         for i, step in enumerate(rotate_steps):
             if cancel_flag and cancel_flag():
                 raise RuntimeError("Cancelled")
@@ -49,23 +57,56 @@ class PolarizerCalibration:
             polarizer.move_to(step)
             time.sleep(1)
 
-            _, power_a, _ = powermeter.read_buffer(
-                channel="A", buff_size=300, wavelength=wavelength
-            )
+            self.log.info(f"Step {i + 1}/{total_steps} | angle={step}° | reading A")
+            try:
+                _, power_a, _ = powermeter.read_buffer(
+                    channel="A", buff_size=300, wavelength=wavelength
+                )
+            except Exception as e:
+                self.log.error(
+                    f"Step {i + 1}/{total_steps} | angle={step}° | "
+                    f"channel A read failed: {e}"
+                )
+                powermeter.log_summary(f"aborted at {step}deg, channel A")
+                raise
             power_data_a.append(power_a)
 
             time.sleep(0.5)
 
-            _, power_b, _ = powermeter.read_buffer(
-                channel="B", buff_size=300, wavelength=wavelength
-            )
+            self.log.info(f"Step {i + 1}/{total_steps} | angle={step}° | reading B")
+            try:
+                _, power_b, _ = powermeter.read_buffer(
+                    channel="B", buff_size=300, wavelength=wavelength
+                )
+            except Exception as e:
+                self.log.error(
+                    f"Step {i + 1}/{total_steps} | angle={step}° | "
+                    f"channel B read failed: {e}"
+                )
+                powermeter.log_summary(f"aborted at {step}deg, channel B")
+                raise
             power_data_b.append(power_b)
 
             time.sleep(0.5)
 
+            self.log.info(
+                f"Step {i + 1}/{total_steps} | angle={step}° | "
+                f"A={power_a * 1e3:.4f} mW | B={power_b * 1e6:.3f} uW"
+            )
+
             if power_a <= 1e-6 or power_b <= 0.01e-6:
-                raise ValueError("Measurement error!")
-            
+                self.log.error(
+                    f"Implausible reading at {step}°: "
+                    f"A={power_a} W, B={power_b} W"
+                )
+                powermeter.log_summary(f"implausible reading at {step}deg")
+                raise ValueError(
+                    f"Measurement error at {step}°: "
+                    f"A={power_a * 1e3:.4f} mW, B={power_b * 1e6:.3f} uW"
+                )
+
+
+        powermeter.log_summary(f"calibration {wavelength} nm")
 
         filename = self.calibration_dir / f"{timestamp}_{wavelength}_{self.mode}.txt"
         np.savetxt(filename, [power_data_a, power_data_b, rotate_steps])

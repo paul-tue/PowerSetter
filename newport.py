@@ -1,8 +1,15 @@
 from ctypes import *
 import atexit
+import logging
+import threading
 import time
 import sys
 import numpy as np
+
+# the handlers for these are attached by logger.py, if nobody attaches one the
+# records are simply dropped, so newport.py stays usable as a standalone module
+DEVICE_LOG = logging.getLogger("PowerControl.device")
+SESSION_LOG = logging.getLogger("PowerControl")
 
 
 class CommandError(Exception):
@@ -15,6 +22,18 @@ class Newport_2936R():
     Class for using Newport powermeters
     """
     def __init__(self):
+        # ---- diagnostics ----
+        # Passive bookkeeping only, nothing here changes what is sent to the
+        # meter. It answers the question "what state was the instrument in when
+        # this query timed out?", which the raw error message cannot.
+        self._selected_channel = None
+        self._channel_switched_at = None
+        self._ds_enabled = False
+        self._ds_enabled_at = None
+        self._stats = {"write": 0, "write_fail": 0,
+                       "ask": 0, "ask_fail": 0, "stale_bytes": 0}
+        self._read_latencies = []
+
         try:
             self.LIBNAME = "./usbdll.dll" #"C:/Program Files/Newport/Newport USB Driver/Bin/usbdll.dll"
             self.lib = windll.LoadLibrary(self.LIBNAME)
@@ -97,13 +116,28 @@ class Newport_2936R():
         :return: None
         :raise CommandError:
         """
-        self._flush_input()
+        stale_bytes, stale_reads = self._flush_input()
         query = create_string_buffer(query_string.encode("utf-8"))
         leng = c_ulong(sizeof(query))
         cdevice_id = c_long(self.device_id)
+
+        self._stats["ask"] += 1
+        # state at the moment of the query, not after it failed
+        context = self._context()
+        stale = f"stale={stale_bytes}B/{stale_reads}"
+
+        t_send = time.perf_counter()
         status = self.lib.newp_usb_send_ascii(
             self.device_id, byref(query), leng)
+        send_ms = (time.perf_counter() - t_send) * 1e3
         if status != 0:
+            self._stats["ask_fail"] += 1
+            DEVICE_LOG.warning(
+                f"ASK   | FAIL@send | send={send_ms:7.1f} ms | send_status={status} | "
+                f"{stale} | {context} | {query_string!r}")
+            SESSION_LOG.warning(
+                f"Powermeter rejected query {query_string!r} "
+                f"(send status {status}, {context})")
             raise CommandError(
                 'Something apperars to be wrong with your query string')
         else:
@@ -112,13 +146,39 @@ class Newport_2936R():
         response = create_string_buffer(b'\x00' * 1024)
         leng = c_ulong(1024)
         read_bytes = c_ulong()
+        t_read = time.perf_counter()
         status = self.lib.newp_usb_get_ascii(
             cdevice_id, byref(response), leng, byref(read_bytes))
+        read_ms = (time.perf_counter() - t_read) * 1e3
         if status != 0:
+            self._stats["ask_fail"] += 1
+            DEVICE_LOG.warning(
+                f"ASK   | FAIL@read | send={send_ms:7.1f} ms read={read_ms:7.1f} ms | "
+                f"read_status={status} read_bytes={read_bytes.value} | "
+                f"{stale} | {context} | {query_string!r}")
+            SESSION_LOG.warning(
+                f"Powermeter did not answer {query_string!r} within the 200 ms wait "
+                f"(read status {status} after {read_ms:.0f} ms, {context})")
             raise CommandError(
                 'Connection error or Something apperars to be wrong with your query string')
         else:
-            answer = response.value[0:read_bytes.value].decode().rstrip('\r\n')
+            raw = response.value[0:read_bytes.value]
+            try:
+                answer = raw.decode().rstrip('\r\n')
+            except UnicodeDecodeError:
+                # undecodable bytes mean command and answer ran out of step
+                DEVICE_LOG.warning(
+                    f"ASK   | GARBAGE   | send={send_ms:7.1f} ms read={read_ms:7.1f} ms | "
+                    f"raw={raw!r} | {stale} | {context} | {query_string!r}")
+                SESSION_LOG.warning(
+                    f"Powermeter returned undecodable data for {query_string!r}: {raw!r}")
+                raise
+
+        self._read_latencies.append(read_ms)
+        DEVICE_LOG.debug(
+            f"ASK   | ok        | send={send_ms:7.1f} ms read={read_ms:7.1f} ms | "
+            f"read_bytes={read_bytes.value} | {stale} | {context} | "
+            f"{query_string!r} -> {answer!r}")
         return answer
 
 
@@ -133,14 +193,32 @@ class Newport_2936R():
         command = create_string_buffer(command_string.encode("utf-8"))
         length = c_ulong(sizeof(command))
         cdevice_id = c_long(self.device_id)
+
+        context = self._context()
+        t_send = time.perf_counter()
         status = self.lib.newp_usb_send_ascii(
             cdevice_id, byref(command), length)
+        send_ms = (time.perf_counter() - t_send) * 1e3
+
+        self._stats["write"] += 1
+        self._track_command(command_string)
+
         try:
             if status != 0:
+                self._stats["write_fail"] += 1
+                DEVICE_LOG.warning(
+                    f"WRITE | FAIL | {send_ms:7.1f} ms | send_status={status} | "
+                    f"{context} | {command_string!r}")
+                # this error is swallowed below, but a dropped command
+                # desynchronises everything after it, so make it visible
+                SESSION_LOG.warning(
+                    f"Powermeter did not accept command {command_string!r} "
+                    f"(send status {status}, {context})")
                 raise CommandError(
                     'Connection error or something apperars to be wrong with your command string')
             else:
-                pass
+                DEVICE_LOG.debug(
+                    f"WRITE | ok   | {send_ms:7.1f} ms | {context} | {command_string!r}")
         except CommandError as e:
             print(e)
 
@@ -394,10 +472,22 @@ class Newport_2936R():
             print("Exiting the Newport console")
 
     def _flush_input(self):
+        """
+        Drops whatever is still sitting in the driver read buffer.
+
+        Returns
+        --------------
+        :return tuple[int, int]: (discarded bytes, number of reads). Anything
+            other than (0, 0) means a previous query answered late and that
+            command and answer are running out of step.
+        """
         response = create_string_buffer(b'\x00' * 1024)
         leng = c_ulong(1024)
         read_bytes = c_ulong()
         cdevice_id = c_long(self.device_id)
+
+        discarded = 0
+        reads = 0
 
         while True:
             status = self.lib.newp_usb_get_ascii(
@@ -405,3 +495,84 @@ class Newport_2936R():
             )
             if status != 0 or read_bytes.value == 0:
                 break
+            discarded += read_bytes.value
+            reads += 1
+            self._stats["stale_bytes"] += read_bytes.value
+            DEVICE_LOG.warning(
+                f"FLUSH | discarded {read_bytes.value} stale bytes: "
+                f"{response.value[0:read_bytes.value]!r} | {self._context()}")
+
+        return discarded, reads
+
+    # -------------------------------------------------
+    # Diagnostics
+    # -------------------------------------------------
+    def _track_command(self, command_string: str) -> None:
+        """
+        Records the channel and data store state implied by an outgoing
+        command, so that a later timeout can be related to them.
+        """
+        cmd = command_string.strip().upper()
+
+        if cmd.startswith("PM:CHAN"):
+            self._selected_channel = {"1": "A", "2": "B"}.get(cmd[-1], "?")
+            self._channel_switched_at = time.monotonic()
+        elif "DS:EN" in cmd:
+            enabled = cmd.endswith("1")
+            if enabled and not self._ds_enabled:
+                # only on the off -> on edge, so that ds_age reports how long
+                # the store has been acquiring without ever being stopped
+                self._ds_enabled_at = time.monotonic()
+            elif not enabled:
+                self._ds_enabled_at = None
+            self._ds_enabled = enabled
+
+    def _context(self) -> str:
+        """
+        One line description of the instrument state, added to every log entry.
+
+        ``ds_age`` is how long the data store has been acquiring and
+        ``chan_age`` how long ago the channel was switched. If timeouts cluster
+        at small ``chan_age`` or large ``ds_age`` the cause is on our side.
+        ``thread`` exposes concurrent access from calibration and closed loop.
+        """
+        now = time.monotonic()
+        ds_age = (f"{now - self._ds_enabled_at:.1f}s"
+                  if self._ds_enabled_at is not None else "-")
+        chan_age = (f"{now - self._channel_switched_at:.1f}s"
+                    if self._channel_switched_at is not None else "-")
+        return (f"ch={self._selected_channel or '?'} "
+                f"ds={'on' if self._ds_enabled else 'off'} "
+                f"ds_age={ds_age} chan_age={chan_age} "
+                f"thread={threading.current_thread().name}")
+
+    def reset_stats(self) -> None:
+        """
+        Starts a new counting period, call before a calibration.
+        """
+        self._stats = dict.fromkeys(self._stats, 0)
+        self._read_latencies = []
+
+    def log_summary(self, label: str = "") -> None:
+        """
+        Writes the transaction totals of the current counting period to both
+        logs. Call after a calibration to see how healthy the USB link was.
+        """
+        latencies = sorted(self._read_latencies)
+        if latencies:
+            median = latencies[len(latencies) // 2]
+            p95 = latencies[min(int(len(latencies) * 0.95), len(latencies) - 1)]
+            latency = (f"median={median:.0f} ms p95={p95:.0f} ms "
+                       f"max={latencies[-1]:.0f} ms")
+        else:
+            latency = "no successful reads"
+
+        summary = (
+            f"Powermeter link summary {label} | "
+            f"writes={self._stats['write']} (failed {self._stats['write_fail']}) | "
+            f"queries={self._stats['ask']} (failed {self._stats['ask_fail']}) | "
+            f"stale bytes flushed={self._stats['stale_bytes']} | "
+            f"read latency {latency}")
+
+        DEVICE_LOG.info(summary)
+        SESSION_LOG.info(summary)

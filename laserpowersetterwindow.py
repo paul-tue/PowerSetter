@@ -127,6 +127,15 @@ class LaserPowerSetterWindow(QtWidgets.QMainWindow):
         try:
             powermeter = Newport_2936R()
             self.log.info(f"Powermeter succesfully connected: {powermeter.model_number}")
+            self.log.info(
+                f"Powermeter device id: {powermeter.device_id} | "
+                f"serial number: {powermeter.serial_number}"
+            )
+            try:
+                # firmware revision, useful when comparing working and failing setups
+                self.log.info(f"Powermeter identification: {powermeter.ask('*IDN?')}")
+            except Exception as e:
+                self.log.warning(f"Powermeter did not answer *IDN?: {e}")
             self.status_mgr.pm_connected(True)
             self.status_mgr.show_success("Powermeter connected")
         except (ConnectionError, OSError) as e:
@@ -624,7 +633,7 @@ class LaserPowerSetterWindow(QtWidgets.QMainWindow):
 
     def _calibration_error(self, dialog, message, thread):
         QtWidgets.QMessageBox.critical(dialog, "Calibration error", message)
-        self.log.error("Error occured during calibration")
+        self.log.error(f"Error occured during calibration: {message}")
         self.status_mgr.show_error("Calibration error")
         dialog.reject()
 
