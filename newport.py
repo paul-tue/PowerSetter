@@ -34,6 +34,10 @@ class Newport_2936R():
                        "ask": 0, "ask_fail": 0, "stale_bytes": 0}
         self._read_latencies = []
 
+        # wavelength limits per channel, filled on first use, see
+        # _wavelength_limits_for_current_channel()
+        self._wavelength_limits = {}
+
         try:
             self.LIBNAME = "./usbdll.dll" #"C:/Program Files/Newport/Newport USB Driver/Bin/usbdll.dll"
             self.lib = windll.LoadLibrary(self.LIBNAME)
@@ -223,6 +227,38 @@ class Newport_2936R():
             print(e)
 
 
+    def _wavelength_limits_for_current_channel(self) -> tuple:
+        """
+        Wavelength limits of the detector on the currently selected channel.
+
+        The limits belong to the detector and cannot change while it stays
+        connected, but each query costs a few hundred milliseconds. They used
+        to be asked again for every single reading, which made up 40 percent
+        of all queries during a calibration and produced the slowest responses
+        of the whole run, so they are cached.
+
+        The cache is per channel because channel A and channel B carry
+        different detectors with different ranges.
+
+        Returns
+        ------------
+        :return tuple[float, float]: (minimum, maximum) wavelength in nanometers
+        """
+        channel = self._selected_channel
+
+        if channel not in self._wavelength_limits:
+            self._wavelength_limits[channel] = (
+                float(self.ask('PM:MIN:Lambda?')),
+                float(self.ask('PM:MAX:Lambda?'))
+            )
+            min_lambda, max_lambda = self._wavelength_limits[channel]
+            DEVICE_LOG.info(
+                f"LIMITS | channel {channel}: "
+                f"{min_lambda:.0f} - {max_lambda:.0f} nm, cached")
+
+        return self._wavelength_limits[channel]
+
+
     def set_wavelength(self, wavelength) -> None:
         """
         Sets the wavelength on the device
@@ -239,8 +275,7 @@ class Newport_2936R():
             print('Warning: Wavelength has to be an integer. Converting to integer')
             wavelength = int(wavelength)
 
-        min_lambda = float(self.ask('PM:MIN:Lambda?'))
-        max_lambda = float(self.ask('PM:MAX:Lambda?'))
+        min_lambda, max_lambda = self._wavelength_limits_for_current_channel()
 
         if min_lambda <= wavelength <= max_lambda:
             self.write("PM:DS:Clear")
@@ -324,6 +359,14 @@ class Newport_2936R():
         # Waits for the buffer is full or not.
         #while int(self.ask("PM:DS:COUNT?")) < buff_size:
         time.sleep(1e-3 * interval_ms * buff_size + 1)
+        # Stop acquiring before reading the results. A running data store keeps
+        # the instrument busy: measured over a full calibration it raised the
+        # response time of every query from well under a millisecond to a
+        # median of 190 ms with peaks of 830 ms, close enough to the driver
+        # read timeout to explain the sporadic connection errors. Stopping it
+        # also means mean and standard deviation are computed over a buffer
+        # that no longer changes between the two queries.
+        self.write("PM:DS:ENable 0")
         actualwavelength = float(self.ask("PM:Lambda?"))
         mean_power = float(self.ask("PM:STAT:MEAN?"))
         std_power = float(self.ask("PM:STAT:SDEV?"))
